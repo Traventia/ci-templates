@@ -28,12 +28,10 @@ Con `secrets: inherit` llegan solos si están en la org.
 | ----------------------- | -------------------------------------------- | --------- |
 | `AWS_CI_BUCKET`         | Bucket de ci-scripts                         | ✅        |
 | `AWS_CI_BUCKET_REGION`  | Región del bucket de ci-scripts              | ✅        |
-| `AWS_ACCESS_KEY_ID`     | Clave con la que se baja ci-scripts          | ✅ (*)    |
-| `AWS_SECRET_ACCESS_KEY` | Secreto de esa clave                         | ✅ (*)    |
 
-(*) Declarados opcionales en `workflow_call` pero el job falla al empezar si no llegan: el rol de CI
-del catálogo solo puede escribir catálogos, no leer ci-scripts, y en runners de GitHub no hay rol de
-instancia.
+No usa la clave estática de la org (`AWS_ACCESS_KEY_ID`), que ya no tiene permisos sobre ci-scripts.
+ci-scripts se baja con el mismo rol de CI del catálogo, que tiene `GetObject` sobre
+`ci-scripts.zip`.
 
 ## Variables de repo
 
@@ -44,12 +42,12 @@ instancia.
 
 ## Pasos
 
-1. Comprueba que corre en la rama por defecto, que llegan la clave para ci-scripts, el rol y el
-   bucket, y que el prefijo no está vacío, no empieza por `/` y acaba en `/`.
-2. Hace checkout del repo en `marketplace/` y baja ci-scripts a `ci/scripts`.
+1. Comprueba que corre en la rama por defecto, que llegan el rol y el bucket, y que el prefijo no está vacío, no empieza por `/` y acaba en `/`.
+2. Hace checkout del repo en `marketplace/`, asume el rol de CI por OIDC y baja ci-scripts a
+   `ci/scripts`.
 3. Ejecuta `catalog.py`. Si el repo no da un catálogo válido, falla aquí con el fichero culpable y
    **no se sube nada**: el catálogo anterior sigue en S3.
-4. Asume el rol de CI por OIDC y sube el catálogo (`Content-Type: application/json`).
+4. Sube el catálogo con el mismo rol (`Content-Type: application/json`).
 
 Una sola ejecución por repo a la vez (`concurrency` por repo, sin cancelar la que corre).
 
@@ -59,7 +57,7 @@ Una sola ejecución por repo a la vez (`concurrency` por repo, sin cancelar la q
 - **`Solo se publica desde la rama por defecto`:** se lanzó a mano desde otra rama.
 - **`Falta 'permissions: id-token: write'`:** el workflow que llama no declara el permiso.
 - **`AccessDenied` al asumir el rol:** el repo o la rama no están en la confianza del rol de CI.
-- **`Faltan AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY`:** el workflow que llama no pasa
-  `secrets: inherit` o la org no comparte esos secretos con el repo.
+- **`403` en `HeadObject` al bajar ci-scripts:** el rol de CI no tiene `GetObject` sobre
+  `ci-scripts.zip` (lo concede infra).
 - **`ci/scripts/catalog.py: No such file`:** la versión de ci-scripts publicada aún no trae
   `catalog.py`.
