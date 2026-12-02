@@ -1,0 +1,22 @@
+# .github/workflows/publish-catalog.yml en el repo del marketplace.
+# Sustituye `main` por la rama por defecto del repo.
+name: Publish AI marketplace catalog
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Sin `id-token: write` no se puede asumir el rol por OIDC. Declarar
+# `permissions` sustituye el conjunto por defecto: hace falta `contents: read`.
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  catalog:
+    uses: Traventia/ci-templates/.github/workflows/ai-marketplace-catalog.yml@main
+    with:
+      aws_role_to_assume: ${{ vars.AI_MARKETPLACE_CI_ROLE_ARN }}
+      bucket: ${{ vars.AI_MARKETPLACE_BUCKET }}
+    secrets: inherit

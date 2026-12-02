@@ -246,3 +246,11 @@ jobs:
 - Verificar credenciales de Kubernetes
 - Comprobar que los deployments existan en el cluster
 - Revisar permisos del usuario de Kubernetes
+
+---
+
+# Otros workflows
+
+| Workflow                   | Para qué                                                               | Docs                                    |
+| -------------------------- | ---------------------------------------------------------------------- | --------------------------------------- |
+| `ai-marketplace-catalog.yml` | Publica el `catalog.json` de un marketplace de plugins/skills de IA en S3 | `examples/ai-marketplace-catalog/README.md` |
