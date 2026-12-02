@@ -1,0 +1,168 @@
+name: 'AI marketplace catalog'
+
+# ============================================================
+#  Genera el catalog.json de un marketplace de plugins/skills de
+#  IA y lo sube a S3, donde lo leen los servicios internos.
+#
+#  - El parseo es de `catalog.py` (ci-scripts, privado). Si el
+#    repo no produce un catalogo valido, el job falla ANTES de
+#    pedir credenciales de escritura: no se sube nada y el
+#    catalogo anterior sigue en S3.
+#  - La clave en S3 sale del nombre del repo que llama
+#    (`github.event.repository.name`) y NO es un input: la
+#    plantilla no deja elegirla. (El rol puede escribir en todo
+#    el prefijo; el IAM no lo acota por repo.)
+#  - Solo publica desde la rama por defecto del repo que llama.
+#  - Dos credenciales distintas:
+#      * bajar ci-scripts: la clave estatica de la org
+#        (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY), como el
+#        resto de plantillas;
+#      * subir el catalogo: el rol de CI por OIDC
+#        (input aws_role_to_assume), que solo puede escribir
+#        bajo el prefijo de los catalogos.
+#
+#  OJO: repo PUBLICO. Ni el ARN del rol ni el bucket se escriben
+#  aqui; llegan del workflow que llama (variables de repo).
+# ============================================================
+
+on:
+  workflow_call:
+    inputs:
+      aws_role_to_assume:
+        description: >-
+          ARN del rol de CI que asumir por OIDC para subir el catalogo. El
+          workflow que llama necesita `permissions: id-token: write`.
+        required: true
+        type: string
+      bucket:
+        description: 'Bucket S3 donde se publica el catalogo'
+        required: true
+        type: string
+      prefix:
+        description: 'Prefijo de la clave en el bucket (acabado en /)'
+        required: false
+        type: string
+        default: 'marketplaces/'
+      aws_region:
+        description: 'Region del bucket del catalogo'
+        required: false
+        type: string
+        default: 'eu-west-1'
+    secrets:
+      AWS_CI_BUCKET:
+        required: true
+      AWS_CI_BUCKET_REGION:
+        required: true
+      AWS_ACCESS_KEY_ID:
+        required: false
+      AWS_SECRET_ACCESS_KEY:
+        required: false
+
+concurrency:
+  group: ai-marketplace-catalog-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Antes que nada: si faltan las variables de repo, el error de
+      # configure-aws o de `aws s3 cp` no dice cual. Mejor decirlo aqui.
+      - name: Check inputs
+        shell: bash
+        env:
+          ROLE: ${{ inputs.aws_role_to_assume }}
+          BUCKET: ${{ inputs.bucket }}
+          PREFIX: ${{ inputs.prefix }}
+          REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          HAS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
+          HAS_KEY_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
+        run: |
+          fail=0
+          # Un workflow_dispatch desde otra rama publicaria un catalogo sin
+          # mergear encima del bueno. Solo se publica la rama por defecto.
+          if [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Solo se publica desde la rama por defecto ($DEFAULT_BRANCH); esta ejecucion es de $REF."
+            fail=1
+          fi
+          # En runners de GitHub no hay rol de instancia: sin la clave, la
+          # bajada de ci-scripts fallaria mas tarde con un error poco claro.
+          if [ "$HAS_KEY_ID" != "true" ] || [ "$HAS_KEY_SECRET" != "true" ]; then
+            echo "::error::Faltan AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY para bajar ci-scripts. Llama a la plantilla con 'secrets: inherit'."
+            fail=1
+          fi
+          if [ -z "$ROLE" ]; then
+            echo "::error::aws_role_to_assume viene vacio. Define la variable de repo con el ARN del rol de CI (p. ej. AI_MARKETPLACE_CI_ROLE_ARN)."
+            fail=1
+          fi
+          if [ -z "$BUCKET" ]; then
+            echo "::error::bucket viene vacio. Define la variable de repo con el bucket del catalogo (p. ej. AI_MARKETPLACE_BUCKET)."
+            fail=1
+          fi
+          case "$PREFIX" in
+            ''|/*) echo "::error::prefix no puede venir vacio ni empezar por '/' (recibido: '$PREFIX')."; fail=1 ;;
+            */) ;;
+            *) echo "::error::prefix debe acabar en '/' (recibido: '$PREFIX')."; fail=1 ;;
+          esac
+          exit "$fail"
+
+      - name: Checkout marketplace repo
+        uses: actions/checkout@v4
+        with:
+          path: marketplace
+
+      - name: Checkout CI scripts
+        uses: Traventia/ci-templates/.github/actions/checkout-ci-scripts@main
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_CI_BUCKET_REGION }}
+          s3-bucket: ${{ secrets.AWS_CI_BUCKET }}
+
+      # Solo biblioteca estandar de Python 3: no hay pip install. Si falla,
+      # el mensaje de catalog.py nombra el fichero culpable y no se sube nada.
+      - name: Build catalog
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+          OUT: ${{ runner.temp }}/catalog.json
+        run: |
+          python3 ci/scripts/catalog.py \
+            --repo-root marketplace \
+            --repo "$REPO" \
+            --commit "$COMMIT" \
+            --branch "$BRANCH" \
+            --out "$OUT"
+          # Resumen informativo: nunca debe tumbar el paso.
+          python3 - "$OUT" <<'PY' || echo "No se pudo resumir el catalogo (se sube igual)."
+          import json, sys
+          c = json.load(open(sys.argv[1]))
+          plugins = c.get("plugins") or []
+          skills = sum(len(p.get("skills") or []) for p in plugins)
+          name = (c.get("marketplace") or {}).get("name")
+          print("Catalogo generado: marketplace=%s plugins=%d skills=%d" % (name, len(plugins), skills))
+          PY
+
+      # Sustituye las credenciales de la clave estatica por las del rol de
+      # CI, que solo puede escribir catalogos.
+      - name: Configure AWS credentials (catalog role)
+        uses: Traventia/ci-templates/.github/actions/configure-aws@main
+        with:
+          role-to-assume: ${{ inputs.aws_role_to_assume }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Upload catalog
+        shell: bash
+        env:
+          BUCKET: ${{ inputs.bucket }}
+          PREFIX: ${{ inputs.prefix }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          OUT: ${{ runner.temp }}/catalog.json
+        run: |
+          KEY="${PREFIX}${REPO_NAME}/catalog.json"
+          aws s3 cp "$OUT" "s3://${BUCKET}/${KEY}" --content-type application/json
+          echo "Publicado: ${KEY}" >> "$GITHUB_STEP_SUMMARY"
