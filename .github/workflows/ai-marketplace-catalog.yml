@@ -5,21 +5,19 @@ name: 'AI marketplace catalog'
 #  IA y lo sube a S3, donde lo leen los servicios internos.
 #
 #  - El parseo es de `catalog.py` (ci-scripts, privado). Si el
-#    repo no produce un catalogo valido, el job falla ANTES de
-#    pedir credenciales de escritura: no se sube nada y el
-#    catalogo anterior sigue en S3.
+#    repo no produce un catalogo valido, el job falla antes del
+#    paso de subida: no se sube nada y el catalogo anterior
+#    sigue en S3.
 #  - La clave en S3 sale del nombre del repo que llama
 #    (`github.event.repository.name`) y NO es un input: la
 #    plantilla no deja elegirla. (El rol puede escribir en todo
 #    el prefijo; el IAM no lo acota por repo.)
 #  - Solo publica desde la rama por defecto del repo que llama.
-#  - Dos credenciales distintas:
-#      * bajar ci-scripts: la clave estatica de la org
-#        (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY), como el
-#        resto de plantillas;
-#      * subir el catalogo: el rol de CI por OIDC
-#        (input aws_role_to_assume), que solo puede escribir
-#        bajo el prefijo de los catalogos.
+#  - Una sola credencial: el rol de CI por OIDC (input
+#    aws_role_to_assume). Puede leer ci-scripts.zip y escribir
+#    bajo el prefijo de los catalogos, nada mas. La clave
+#    estatica de la org (AWS_ACCESS_KEY_ID) ya no tiene permisos
+#    sobre ci-scripts (403).
 #
 #  OJO: repo PUBLICO. Ni el ARN del rol ni el bucket se escriben
 #  aqui; llegan del workflow que llama (variables de repo).
@@ -53,10 +51,6 @@ on:
         required: true
       AWS_CI_BUCKET_REGION:
         required: true
-      AWS_ACCESS_KEY_ID:
-        required: false
-      AWS_SECRET_ACCESS_KEY:
-        required: false
 
 concurrency:
   group: ai-marketplace-catalog-${{ github.repository }}
@@ -77,20 +71,12 @@ jobs:
           PREFIX: ${{ inputs.prefix }}
           REF: ${{ github.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          HAS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
-          HAS_KEY_SECRET: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
         run: |
           fail=0
           # Un workflow_dispatch desde otra rama publicaria un catalogo sin
           # mergear encima del bueno. Solo se publica la rama por defecto.
           if [ "$REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
             echo "::error::Solo se publica desde la rama por defecto ($DEFAULT_BRANCH); esta ejecucion es de $REF."
-            fail=1
-          fi
-          # En runners de GitHub no hay rol de instancia: sin la clave, la
-          # bajada de ci-scripts fallaria mas tarde con un error poco claro.
-          if [ "$HAS_KEY_ID" != "true" ] || [ "$HAS_KEY_SECRET" != "true" ]; then
-            echo "::error::Faltan AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY para bajar ci-scripts. Llama a la plantilla con 'secrets: inherit'."
             fail=1
           fi
           if [ -z "$ROLE" ]; then
@@ -113,11 +99,11 @@ jobs:
         with:
           path: marketplace
 
+      # Con el rol de CI por OIDC: tiene GetObject sobre ci-scripts.zip.
       - name: Checkout CI scripts
         uses: Traventia/ci-templates/.github/actions/checkout-ci-scripts@main
         with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          role-to-assume: ${{ inputs.aws_role_to_assume }}
           aws-region: ${{ secrets.AWS_CI_BUCKET_REGION }}
           s3-bucket: ${{ secrets.AWS_CI_BUCKET }}
 
@@ -147,8 +133,8 @@ jobs:
           print("Catalogo generado: marketplace=%s plugins=%d skills=%d" % (name, len(plugins), skills))
           PY
 
-      # Sustituye las credenciales de la clave estatica por las del rol de
-      # CI, que solo puede escribir catalogos.
+      # Mismo rol, ahora en la region del bucket del catalogo (la del
+      # bucket de ci-scripts puede ser otra).
       - name: Configure AWS credentials (catalog role)
         uses: Traventia/ci-templates/.github/actions/configure-aws@main
         with:
